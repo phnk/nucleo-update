@@ -1,0 +1,52 @@
+[
+  {
+    "arguments": [
+      "/usr/bin/arm-none-eabi-g++",
+      "-std=c++20",
+      "-mcpu=cortex-m4",
+      "-mthumb",
+      "-mfloat-abi=hard",
+      "-mfpu=fpv4-sp-d16",
+      "-O2",
+      "-g",
+      "-Wall",
+      "-Wextra",
+      "-fno-exceptions",
+      "-fno-rtti",
+      "-fno-tree-loop-distribute-patterns",
+      "-Iinclude",
+      "-c",
+      "-o",
+      "build/main.o",
+      "main.cpp"
+    ],
+    "directory": "/home/carbor/Desktop/work/code/nucleo-updates/board",
+    "file": "/home/carbor/Desktop/work/code/nucleo-updates/board/main.cpp",
+    "output": "/home/carbor/Desktop/work/code/nucleo-updates/board/build/main.o"
+  },
+  {
+    "arguments": [
+      "/usr/bin/arm-none-eabi-g++",
+      "-std=c++20",
+      "-mcpu=cortex-m4",
+      "-mthumb",
+      "-mfloat-abi=hard",
+      "-mfpu=fpv4-sp-d16",
+      "-O2",
+      "-g",
+      "-Wall",
+      "-Wextra",
+      "-fno-exceptions",
+      "-fno-rtti",
+      "-fno-tree-loop-distribute-patterns",
+      "-Iinclude",
+      "-c",
+      "-o",
+      "build/src/mpc.o",
+      "src/mpc.cpp"
+    ],
+    "directory": "/home/carbor/Desktop/work/code/nucleo-updates/board",
+    "file": "/home/carbor/Desktop/work/code/nucleo-updates/board/src/mpc.cpp",
+    "output": "/home/carbor/Desktop/work/code/nucleo-updates/board/build/src/mpc.o"
+  }
+]

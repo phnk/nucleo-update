@@ -1,0 +1,9 @@
+CompileFlags:
+  Add:
+    - --target=arm-none-eabi
+    - -isystem/usr/lib/gcc/arm-none-eabi/10.3.1/../../../arm-none-eabi/include/c++/10.3.1
+    - -isystem/usr/lib/gcc/arm-none-eabi/10.3.1/../../../arm-none-eabi/include/c++/10.3.1/arm-none-eabi
+    - -isystem/usr/lib/gcc/arm-none-eabi/10.3.1/../../../arm-none-eabi/include/c++/10.3.1/backward
+    - -isystem/usr/lib/gcc/arm-none-eabi/10.3.1/include-fixed
+    - -isystem/usr/lib/gcc/arm-none-eabi/10.3.1/../../../arm-none-eabi/include
+  Remove: [-fno-tree-loop-distribute-patterns]
