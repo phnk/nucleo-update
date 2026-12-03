@@ -1,5 +1,7 @@
 #include <cstdint>
+
 #include "mpc.h"
+#include "degraded.h"
 
 #define REG(addr) (*reinterpret_cast<volatile std::uint32_t*>(addr))
 #define RCC_AHB1ENR REG(0x40023830)  // clock enable: GPIO ports
@@ -62,6 +64,9 @@ volatile std::uint32_t tick;
 Model model;
 float g[N];
 Controller ctl;
+PiController degraded;
+
+volatile bool degraded_active = false;
 
 volatile float x1_now;
 volatile float x2_now;
@@ -81,6 +86,7 @@ struct LogEntry {
     std::int16_t d_mv;
     std::int16_t d_hat_mv;
     std::int16_t mpc_us;
+    std::int16_t mode;
 };
 
 constexpr std::uint32_t LOG_LEN = 1000;
@@ -215,7 +221,29 @@ extern "C" void SysTick_Handler() {
     const float x2 = read_volts(0);
     const float target = ((tick / 500) % 2) ? 1.9f : 1.4f;
 
-    const float u = control_step(ctl, model, g, x1, x2, target);
+    const std::uint32_t t = tick % 1000;
+    const bool want_degraded = (t >= 250 && t < 450) || (t >= 650 && t < 850);
+
+    if (want_degraded && !degraded_active) {
+        pi_init(degraded, ctl.u_prev, x2, target);
+        degraded_active = true;
+    }
+
+    if (!want_degraded && degraded_active) {
+        degraded_active = false;
+    }
+
+
+    float u;
+
+    if (degraded_active) {
+        u = pi_step(degraded, x2, target);
+        mpc_observe(ctl, model, x1, x2, u);
+    } else {
+        u = control_step(ctl, model, g, x1, x2, target);
+    }
+
+
     set_duty(u);
 
     const std::uint32_t cycles = DWT_CYCCNT - start;
@@ -235,6 +263,7 @@ extern "C" void SysTick_Handler() {
         e.d_mv = (GPIOB_IDR & (1u << 10)) ? 3300 : 0;
         e.d_hat_mv = static_cast<std::int16_t>(ctl.d_hat * 1000.0f);
         e.mpc_us = static_cast<std::int16_t>(cycles / CYCLES_PER_US);
+        e.mode = degraded_active ? 1 : 0;
         log_count = log_count + 1;
     }
 
@@ -249,7 +278,7 @@ extern "C" void SysTick_Handler() {
 
 void dump_log() {
     print("# log start\r\n");
-    print("t_ms,target_mv,y_mv,x1_mv,u_permille,d_mv,d_hat_mv,mpc_us\r\n");
+    print("t_ms,target_mv,y_mv,x1_mv,u_permille,d_mv,d_hat_mv,mpc_us,mode\r\n");
     for (std::uint32_t i = 0; i < LOG_LEN; i++) {
         const LogEntry& e = log_buf[i];
         print_num(static_cast<std::int32_t>(i * 10));
@@ -267,6 +296,8 @@ void dump_log() {
         print_num(e.d_hat_mv);
         print(",");
         print_num(e.mpc_us);
+        print(",");
+        print_num(e.mode);
         print("\r\n");
     }
     print("# log end\r\n");
@@ -284,6 +315,7 @@ int main() {
     model = make_model();
     make_pulse_response(model, g);
     controller_init(ctl);
+    pi_init(degraded, 0.5f, 0.0f, 0.0f);
 
     SYST_RVR = PERIOD_CYCLES - 1;
     SYST_CVR = 0;
@@ -304,6 +336,7 @@ int main() {
         next_print = tick + 50;
 
         const std::uint32_t cycles = cycles_now;
+        print(degraded_active ? "[PI ]  " : "[MPC]  ");
         print("target: ");
         print_mv(target_now);
         print("  y  ");

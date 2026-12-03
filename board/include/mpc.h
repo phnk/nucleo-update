@@ -150,3 +150,21 @@ float control_step(Controller& c, const Model& m, const float g[N], float x1, fl
     c.have_pred = true;
     return u;
 }
+
+void mpc_observe(Controller& c, const Model& m, float x1, float x2, float u) {
+    if (c.have_pred) {
+        const float suprise = x2 - c.x2_pred;
+        c.d_hat += D_GAIN * suprise / m.E[1];
+    }
+
+    float p1 = x1;
+    float p2 = x2;
+    model_step(m, p1, p2, u, c.d_hat);
+    c.x2_pred = p2;
+    c.have_pred = true;
+
+    c.u_prev = u;
+    for (int i = 0; i < N; i++) {
+        c.U[i] = u;
+    }
+}
