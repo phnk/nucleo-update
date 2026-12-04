@@ -1,7 +1,9 @@
 #include <cstdint>
 
+#include "config.h"
 #include "mpc.h"
 #include "degraded.h"
+
 
 #define REG(addr) (*reinterpret_cast<volatile std::uint32_t*>(addr))
 #define RCC_AHB1ENR REG(0x40023830)  // clock enable: GPIO ports
@@ -17,7 +19,7 @@
 #define USART2_DR   REG(0x40004404)
 #define USART2_BRR  REG(0x40004408)
 #define USART2_CR1  REG(0x4000440C)
-#define TIM1_CR1    REG(0x40010000)  // TIM1: the PWM on D7
+#define TIM1_CR1    REG(0x40010000)  // TIM1 the PWM on D7
 #define TIM1_EGR    REG(0x40010014)
 #define TIM1_CCMR1  REG(0x40010018)
 #define TIM1_CCER   REG(0x40010020)
@@ -57,7 +59,7 @@ constexpr std::uint32_t DIST_PERIOD_MS = 2000;
 constexpr std::uint32_t CPU_HZ = 84'000'000;
 constexpr std::uint32_t APB1_HZ = CPU_HZ / 2;
 constexpr std::uint32_t CYCLES_PER_US = CPU_HZ / 1'000'000;
-constexpr std::uint32_t PERIOD_CYCLES = CPU_HZ / 100;
+constexpr std::uint32_t PERIOD_CYCLES = CPU_HZ / 1000 * PERIOD_MS;
 
 volatile std::uint32_t tick;
 
@@ -65,6 +67,8 @@ Model model;
 float g[N];
 Controller ctl;
 PiController degraded;
+
+float u_next = 0.5f;
 
 volatile bool degraded_active = false;
 
@@ -217,34 +221,37 @@ void hardware_init() {
 extern "C" void SysTick_Handler() {
     const std::uint32_t start = DWT_CYCCNT;
 
+    const float u_applied = u_next;
+    set_duty(u_applied);
+
     const float x1 = read_volts(1);
     const float x2 = read_volts(0);
-    const float target = ((tick / 500) % 2) ? 1.9f : 1.4f;
 
-    const std::uint32_t t = tick % 1000;
-    const bool want_degraded = (t >= 250 && t < 450) || (t >= 650 && t < 850);
+    const std::uint32_t now_ms = tick * PERIOD_MS;
+    const float target = ((now_ms / 5000) % 2) ? 1.9f : 1.4f;
+
+    const std::uint32_t t = now_ms % 10000;              // position in the 10 s cycle
+    const bool want_degraded = (t >= 2500 && t < 4500) || (t >= 6500 && t < 8500);
 
     if (want_degraded && !degraded_active) {
-        pi_init(degraded, ctl.u_prev, x2, target);
+        pi_init(degraded);
         degraded_active = true;
     }
 
     if (!want_degraded && degraded_active) {
+        controller_init(ctl);
         degraded_active = false;
     }
-
 
     float u;
 
     if (degraded_active) {
         u = pi_step(degraded, x2, target);
-        mpc_observe(ctl, model, x1, x2, u);
     } else {
         u = control_step(ctl, model, g, x1, x2, target);
     }
 
-
-    set_duty(u);
+    u_next = u;
 
     const std::uint32_t cycles = DWT_CYCCNT - start;
     if (cycles > cycles_max) {
@@ -254,12 +261,12 @@ extern "C" void SysTick_Handler() {
         overruns = overruns + 1;
     }
 
-    if (log_count < LOG_LEN) {
+    if (log_count < LOG_LEN && now_ms % 10 == 0) {
         LogEntry& e = log_buf[log_count];
         e.target_mv = static_cast<std::int16_t>(target * 1000.0f);
         e.y_mv = static_cast<std::int16_t>(x2 * 1000.0f);
         e.x1_mv = static_cast<std::int16_t>(x1 * 1000.0f);
-        e.u_permille = static_cast<std::int16_t>(u * 1000.0f);
+        e.u_permille = static_cast<std::int16_t>(u_applied * 1000.0f);
         e.d_mv = (GPIOB_IDR & (1u << 10)) ? 3300 : 0;
         e.d_hat_mv = static_cast<std::int16_t>(ctl.d_hat * 1000.0f);
         e.mpc_us = static_cast<std::int16_t>(cycles / CYCLES_PER_US);
@@ -269,7 +276,7 @@ extern "C" void SysTick_Handler() {
 
     x1_now = x1;
     x2_now = x2;
-    u_now = u;
+    u_now = u_applied;
     target_now = target;
     d_hat_now = ctl.d_hat;
     cycles_now = cycles;
@@ -277,7 +284,9 @@ extern "C" void SysTick_Handler() {
 }
 
 void dump_log() {
-    print("# log start\r\n");
+    print("# period_ms ");
+    print_num(PERIOD_MS);
+    print("\r\n# log start\r\n");
     print("t_ms,target_mv,y_mv,x1_mv,u_permille,d_mv,d_hat_mv,mpc_us,mode\r\n");
     for (std::uint32_t i = 0; i < LOG_LEN; i++) {
         const LogEntry& e = log_buf[i];
@@ -314,8 +323,9 @@ int main() {
 
     model = make_model();
     make_pulse_response(model, g);
+    model.step = compute_step(model, g);
     controller_init(ctl);
-    pi_init(degraded, 0.5f, 0.0f, 0.0f);
+    pi_init(degraded);
 
     SYST_RVR = PERIOD_CYCLES - 1;
     SYST_CVR = 0;
@@ -333,7 +343,7 @@ int main() {
         if (tick < next_print) {
             continue;
         }
-        next_print = tick + 50;
+        next_print = tick + 500 / PERIOD_MS;
 
         const std::uint32_t cycles = cycles_now;
         print(degraded_active ? "[PI ]  " : "[MPC]  ");

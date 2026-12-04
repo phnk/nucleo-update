@@ -1,7 +1,9 @@
 #pragma once
 
+#include "config.h"
+
 constexpr float PI_KP = 2.0f;
-constexpr float PI_KI = 0.2f;
+constexpr float PI_KI = 0.2f * PERIOD_MS / 10;
 
 struct PiController {
     float integral;
@@ -17,8 +19,8 @@ float clamp01(float v) {
     return v;
 }
 
-void pi_init(PiController& c, float u_now, float y, float target) {
-    c.integral = clamp01(u_now - PI_KP * (target - y));
+void pi_init(PiController& c) {
+    c.integral = 0.5f;
 }
 
 float pi_step(PiController& c, float y, float target) {

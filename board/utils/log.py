@@ -23,6 +23,7 @@ with serial.Serial(port, 115200, timeout=1) as s:
     print("Press RESET on the board. Recording takes 10 s, then the board sends it.")
     lines, receiving = [], False
     deadline = time.monotonic() + 120
+    period_ms = 10
     while time.monotonic() < deadline:
         line = s.readline().decode(errors="replace").strip()
         if line == "# log start":
@@ -30,6 +31,8 @@ with serial.Serial(port, 115200, timeout=1) as s:
             print("receiving...")
         elif line == "# log end":
             break
+        elif line.startswith("# period_ms"):
+            period_ms = int(line.split()[-1])
         elif receiving and line:
             lines.append(line)
     else:
@@ -57,7 +60,7 @@ bottom.plot(t, col("d_mv", 0.001), ":", color="tab:red", label="real disturbance
 bottom.plot(t, col("d_hat_mv", 0.001), color="tab:purple", label="estimated disturbance (V)")
 bottom.legend(loc="upper left"); bottom.grid()
 
-cpu.plot(t, [v / 100 for v in col("mpc_us")], color="tab:gray", label="controller CPU use (%)")
+cpu.plot(t, [v / (period_ms * 10) for v in col("mpc_us")], color="tab:gray", label="controller CPU use (%)")
 cpu.set_ylim(0, 100); cpu.set_xlabel("time (s)"); cpu.legend(loc="upper left"); cpu.grid()
 
 mode = col("mode")

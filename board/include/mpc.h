@@ -1,5 +1,7 @@
 #pragma once
 
+#include "config.h"
+
 constexpr float VDD = 3.3f;
 constexpr float R1 = 10e3f;
 constexpr float R2 = 33e3f;
@@ -12,14 +14,14 @@ constexpr int N = 20;
 constexpr float Q = 1.0f;
 constexpr float RHO = 0.05f;
 
-constexpr int ROUNDS = 20;
-constexpr float STEP = 0.6f;
+constexpr int ROUNDS = 10;
 constexpr float D_GAIN = 0.2f;
 
 struct Model {
     float A[2][2];
     float B[2];
     float E[2];
+    float step;
 };
 
 struct Controller {
@@ -35,9 +37,9 @@ void derivatives(float x1, float x2, float u, float d, float& dx1, float& dx2) {
     dx2 = (x1 - x2) / (R3 * C2) + (d - x2) / (R2 * C2);
 }
 
-void simulate_10ms(float x1, float x2, float u, float d, float& x1_out, float& x2_out) {
+void simulate_period(float x1, float x2, float u, float d, float& x1_out, float& x2_out) {
     const float dt = 0.0001f;
-    for (int i = 0; i < 100; i++) {
+    for (int i = 0; i < PERIOD_MS * 10; i++) {
         float dx1, dx2;
         derivatives(x1, x2, u, d, dx1, dx2);
         x1 += dt * dx1;
@@ -51,10 +53,10 @@ void simulate_10ms(float x1, float x2, float u, float d, float& x1_out, float& x
 Model make_model() {
     Model m;
 
-    simulate_10ms(1, 0, 0, 0, m.A[0][0], m.A[1][0]);
-    simulate_10ms(0, 1, 0, 0, m.A[0][1], m.A[1][1]);
-    simulate_10ms(0, 0, 1, 0, m.B[0], m.B[1]);
-    simulate_10ms(0, 0, 0, 1, m.E[0], m.E[1]);
+    simulate_period(1, 0, 0, 0, m.A[0][0], m.A[1][0]);
+    simulate_period(0, 1, 0, 0, m.A[0][1], m.A[1][1]);
+    simulate_period(0, 0, 1, 0, m.B[0], m.B[1]);
+    simulate_period(0, 0, 0, 1, m.E[0], m.E[1]);
 
     return m;
 }
@@ -107,6 +109,35 @@ void gradient(const Model& m, const float g[N], float x1, float x2, float d,
     }
 }
 
+float compute_step(const Model& m, const float g[N]) {
+    float v[N];
+    float hv[N];
+    for (int i = 0; i < N; i++) {
+        v[i] = 1.0f;
+    }
+
+    float lambda = 1.0f;
+    for (int it = 0; it < 100; it++) {
+        gradient(m, g, 0.0f, 0.0f, 0.0f, v, 0.0f, 0.0f, hv);
+        float vhv = 0.0f;
+        float vv = 0.0f;
+        float biggest = 0.0f;
+        for (int i = 0; i < N; i++) {
+            vhv += v[i] * hv[i];
+            vv += v[i] * v[i];
+            const float a = hv[i] < 0 ? -hv[i] : hv[i];
+            if (a > biggest) {
+                biggest = a;
+            }
+        }
+        lambda = vhv / vv;
+        for (int i = 0; i < N; i++) {
+            v[i] = hv[i] / biggest;
+        }
+    }
+    return 1.0f / lambda;                 // the safe limit is 2 / lambda: use half of it
+}
+
 void controller_init(Controller& c) {
     for (int i = 0; i < N; i++) {
         c.U[i] = 0.5f;
@@ -122,15 +153,21 @@ float control_step(Controller& c, const Model& m, const float g[N], float x1, fl
         c.d_hat += D_GAIN * suprise / m.E[1];
     }
 
+    float p1 = x1;
+    float p2 = x2;
+    model_step(m, p1, p2, c.u_prev, c.d_hat);
+    c.x2_pred = p2;
+    c.have_pred = true;
+
     for (int i = 0; i < N - 1; i++) {
         c.U[i] = c.U[i + 1];
     }
 
     float grad[N];
     for (int k = 0; k < ROUNDS; k++) {
-        gradient(m, g, x1, x2, c.d_hat, c.U, c.u_prev, target, grad);
+        gradient(m, g, p1, p2, c.d_hat, c.U, c.u_prev, target, grad);
         for (int j = 0; j < N; j++) {
-            c.U[j] -= STEP * grad[j];
+            c.U[j] -= m.step * grad[j];
             if (c.U[j] < 0) {
                 c.U[j] = 0;
             }
@@ -142,29 +179,5 @@ float control_step(Controller& c, const Model& m, const float g[N], float x1, fl
     }
     const float u = c.U[0];
     c.u_prev = u;
-
-    float p1 = x1;
-    float p2 = x2;
-    model_step(m, p1, p2, u, c.d_hat);
-    c.x2_pred = p2;
-    c.have_pred = true;
     return u;
-}
-
-void mpc_observe(Controller& c, const Model& m, float x1, float x2, float u) {
-    if (c.have_pred) {
-        const float suprise = x2 - c.x2_pred;
-        c.d_hat += D_GAIN * suprise / m.E[1];
-    }
-
-    float p1 = x1;
-    float p2 = x2;
-    model_step(m, p1, p2, u, c.d_hat);
-    c.x2_pred = p2;
-    c.have_pred = true;
-
-    c.u_prev = u;
-    for (int i = 0; i < N; i++) {
-        c.U[i] = u;
-    }
 }
