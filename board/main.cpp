@@ -1,9 +1,8 @@
 #include <cstdint>
 
 #include "config.h"
-#include "mpc.h"
+#include "api.h"
 #include "degraded.h"
-
 
 #define REG(addr) (*reinterpret_cast<volatile std::uint32_t*>(addr))
 #define RCC_AHB1ENR REG(0x40023830)  // clock enable: GPIO ports
@@ -53,6 +52,10 @@
 #define FLASH_ACR   REG(0x40023C00)  // flash access control: wait states, caches
 #define ADC_CCR     REG(0x40012304)  // ADC common control: ADC clock divider
 
+#define SCB_VTOR    REG(0xE000ED08)  // where the CPU looks for the vector table
+#define SCB_SHPR3   REG(0xE000ED20)  // SysTick priority
+#define NVIC_ISER1  REG(0xE000E104)  // interrupt enable, interrupts 32-63
+
 constexpr std::uint32_t PWM_TOP = 1000;
 constexpr std::uint32_t DIST_PERIOD_MS = 2000;
 
@@ -61,22 +64,25 @@ constexpr std::uint32_t APB1_HZ = CPU_HZ / 2;
 constexpr std::uint32_t CYCLES_PER_US = CPU_HZ / 1'000'000;
 constexpr std::uint32_t PERIOD_CYCLES = CPU_HZ / 1000 * PERIOD_MS;
 
+constexpr std::uint32_t SLOT_A = 0x20010000;
+constexpr std::uint32_t SLOT_B = 0x20014000;
+constexpr std::uint32_t SLOT_SIZE = 0x4000;
+
 volatile std::uint32_t tick;
 
-Model model;
-float g[N];
-Controller ctl;
+const ControllerHeader* volatile active = nullptr;
+extern const void* vector_table[55];
+
 PiController degraded;
 
 float u_next = 0.5f;
 
-volatile bool degraded_active = false;
+volatile bool degraded_active = true;
 
 volatile float x1_now;
 volatile float x2_now;
 volatile float u_now;
 volatile float target_now;
-volatile float d_hat_now;
 
 volatile std::uint32_t cycles_now;
 volatile std::uint32_t cycles_max;
@@ -88,7 +94,6 @@ struct LogEntry {
     std::int16_t x1_mv;
     std::int16_t u_permille;
     std::int16_t d_mv;
-    std::int16_t d_hat_mv;
     std::int16_t mpc_us;
     std::int16_t mode;
 };
@@ -177,17 +182,17 @@ void hardware_init() {
     RCC_APB1ENR = RCC_APB1ENR | (1u << 0) | (1u << 17);    // TIM2, USART2
     RCC_APB2ENR = RCC_APB2ENR | (1u << 0) | (1u << 8);     // TIM1, ADC1
 
-    // Pins: PA0 (A0), PA1 (A1) analog; PA2 USART2 TX; PA8 (D7) TIM1; PB10 (D6) TIM2
-    GPIOA_MODER = (GPIOA_MODER & ~((3u << 0) | (3u << 2) | (3u << 4) | (3u << 16)))
-                | (3u << 0) | (3u << 2) | (2u << 4) | (2u << 16);
-    GPIOA_AFRL = (GPIOA_AFRL & ~(0xFu << 8)) | (7u << 8);  // PA2: AF7 = USART2
+    // Pins: PA0 (A0), PA1 (A1) analog; PA2/PA3 USART2 TX/RX; PA8 (D7) TIM1; PB10 (D6) TIM2
+    GPIOA_MODER = (GPIOA_MODER & ~((3u << 0) | (3u << 2) | (3u << 4) | (3u << 6) | (3u << 16)))
+                | (3u << 0) | (3u << 2) | (2u << 4) | (2u << 6) | (2u << 16);
+    GPIOA_AFRL = (GPIOA_AFRL & ~((0xFu << 8) | (0xFu << 12))) | (7u << 8) | (7u << 12);  // PA2, PA3: AF7 = USART2
     GPIOA_AFRH = (GPIOA_AFRH & ~0xFu) | 1u;                // PA8: AF1 = TIM1
     GPIOB_MODER = (GPIOB_MODER & ~(3u << 20)) | (2u << 20);
     GPIOB_AFRH = (GPIOB_AFRH & ~(0xFu << 8)) | (1u << 8);  // PB10: AF1 = TIM2
 
     // Serial port: 115200 baud, transmit only
     USART2_BRR = (APB1_HZ + 115200 / 2) / 115200;
-    USART2_CR1 = (1u << 13) | (1u << 3);
+    USART2_CR1 = (1u << 13) | (1u << 5) | (1u << 3) | (1u << 2);
 
     // ADC: 84-cycle sampling on channels 0 and 1, then switch it on
     ADC1_SMPR2 = 7u | (7u << 3);
@@ -230,25 +235,15 @@ extern "C" void SysTick_Handler() {
     const std::uint32_t now_ms = tick * PERIOD_MS;
     const float target = ((now_ms / 5000) % 2) ? 1.9f : 1.4f;
 
-    const std::uint32_t t = now_ms % 10000;              // position in the 10 s cycle
-    const bool want_degraded = (t >= 2500 && t < 4500) || (t >= 6500 && t < 8500);
+    degraded_active = (active == nullptr);
 
-    if (want_degraded && !degraded_active) {
-        pi_init(degraded);
-        degraded_active = true;
-    }
-
-    if (!want_degraded && degraded_active) {
-        controller_init(ctl);
-        degraded_active = false;
-    }
 
     float u;
 
     if (degraded_active) {
         u = pi_step(degraded, x2, target);
     } else {
-        u = control_step(ctl, model, g, x1, x2, target);
+        u = active->step({x1, x2, target});
     }
 
     u_next = u;
@@ -268,7 +263,6 @@ extern "C" void SysTick_Handler() {
         e.x1_mv = static_cast<std::int16_t>(x1 * 1000.0f);
         e.u_permille = static_cast<std::int16_t>(u_applied * 1000.0f);
         e.d_mv = (GPIOB_IDR & (1u << 10)) ? 3300 : 0;
-        e.d_hat_mv = static_cast<std::int16_t>(ctl.d_hat * 1000.0f);
         e.mpc_us = static_cast<std::int16_t>(cycles / CYCLES_PER_US);
         e.mode = degraded_active ? 1 : 0;
         log_count = log_count + 1;
@@ -278,16 +272,83 @@ extern "C" void SysTick_Handler() {
     x2_now = x2;
     u_now = u_applied;
     target_now = target;
-    d_hat_now = ctl.d_hat;
     cycles_now = cycles;
     tick = tick + 1;
+}
+
+// Upload: 'U', slot letter, image length (4 bytes, little-endian), then the image
+std::uint8_t rx_head[6];
+std::uint8_t* rx_slot;
+std::uint32_t rx_len;
+volatile std::uint32_t rx_count;
+volatile std::uint32_t rx_last_tick;
+volatile bool rx_done;
+
+extern "C" void USART2_IRQHandler() {
+    (void)USART2_SR;                                    // reading SR then DR also clears an overrun
+    const std::uint8_t b = static_cast<std::uint8_t>(USART2_DR);
+    rx_last_tick = tick;
+    if (rx_done) {
+        return;                                         // last image not checked yet
+    }
+    if (rx_count < 6) {
+        rx_head[rx_count] = b;
+        rx_count = (rx_head[0] == 'U') ? rx_count + 1 : 0;
+        if (rx_count == 6) {
+            rx_len = rx_head[2] | (rx_head[3] << 8) | (rx_head[4] << 16) | (rx_head[5] << 24);
+            rx_slot = reinterpret_cast<std::uint8_t*>(rx_head[1] == 'A' ? SLOT_A : SLOT_B);
+            const bool bad = (rx_head[1] != 'A' && rx_head[1] != 'B') || rx_len == 0 || rx_len > SLOT_SIZE
+                          || rx_slot == reinterpret_cast<const std::uint8_t*>(active);
+            if (bad) {
+                rx_count = 0;
+            }
+        }
+        return;
+    }
+    rx_slot[rx_count - 6] = b;
+    rx_count = rx_count + 1;
+    rx_done = (rx_count == 6 + rx_len);
+}
+
+// CRC-32 as in zlib, with the header's crc field counted as zero
+std::uint32_t crc32(const std::uint8_t* p, std::uint32_t n) {
+    std::uint32_t c = 0xFFFFFFFFu;
+    for (std::uint32_t i = 0; i < n; i++) {
+        c ^= (i >= 8 && i < 12) ? 0 : p[i];
+        for (int k = 0; k < 8; k++) {
+            c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
+        }
+    }
+    return ~c;
+}
+
+void check_upload() {
+    if (rx_done) {
+        const auto* h = reinterpret_cast<const ControllerHeader*>(rx_slot);
+        const bool ok = h->magic == MAGIC
+                     && reinterpret_cast<std::uint32_t>(h->end) == reinterpret_cast<std::uint32_t>(rx_slot) + rx_len
+                     && crc32(rx_slot, rx_len) == h->crc;
+        if (ok) {
+            asm volatile("dsb\n isb");
+            h->init();
+            active = h;
+        }
+        print(ok ? "# load ok " : "# load failed ");
+        uart_putc(static_cast<char>(rx_head[1]));
+        print("\r\n");
+        rx_count = 0;
+        rx_done = false;
+    }
+    if (rx_count != 0 && tick - rx_last_tick > 1000 / PERIOD_MS) {
+        rx_count = 0;                                   // transfer stalled: start over
+    }
 }
 
 void dump_log() {
     print("# period_ms ");
     print_num(PERIOD_MS);
     print("\r\n# log start\r\n");
-    print("t_ms,target_mv,y_mv,x1_mv,u_permille,d_mv,d_hat_mv,mpc_us,mode\r\n");
+    print("t_ms,target_mv,y_mv,x1_mv,u_permille,d_mv,mpc_us,mode\r\n");
     for (std::uint32_t i = 0; i < LOG_LEN; i++) {
         const LogEntry& e = log_buf[i];
         print_num(static_cast<std::int32_t>(i * 10));
@@ -302,8 +363,6 @@ void dump_log() {
         print(",");
         print_num(e.d_mv);
         print(",");
-        print_num(e.d_hat_mv);
-        print(",");
         print_num(e.mpc_us);
         print(",");
         print_num(e.mode);
@@ -315,17 +374,12 @@ void dump_log() {
 int main() {
     clock_init();
     hardware_init();
-    print("\r\n MPC, horizon ");
-    print_num(N);
-    print(", ");
-    print_num(ROUNDS);
-    print(" rounds\r\n");
-
-    model = make_model();
-    make_pulse_response(model, g);
-    model.step = compute_step(model, g);
-    controller_init(ctl);
+    print("\r\nbase running, no controller loaded\r\n");
     pi_init(degraded);
+
+    vector_table[16 + 38] = reinterpret_cast<const void*>(USART2_IRQHandler);
+    NVIC_ISER1 = 1u << (38 - 32);                       // USART2 is interrupt 38
+    SCB_SHPR3 = 0x10u << 24;                            // SysTick below USART2, so no byte is lost
 
     SYST_RVR = PERIOD_CYCLES - 1;
     SYST_CVR = 0;
@@ -335,8 +389,10 @@ int main() {
     bool log_sent = false;
 
     while (true) {
+        check_upload();
+
         if (log_count == LOG_LEN && !log_sent) {
-            dump_log();
+            //dump_log();
             log_sent = true;
         }
 
@@ -346,7 +402,14 @@ int main() {
         next_print = tick + 500 / PERIOD_MS;
 
         const std::uint32_t cycles = cycles_now;
-        print(degraded_active ? "[PI ]  " : "[MPC]  ");
+        if (degraded_active) {
+            print("[PI ]  ");
+        } else {
+            print("[V");
+            print_num(static_cast<std::int32_t>(active->version));
+            print("]  ");
+        }
+
         print("target: ");
         print_mv(target_now);
         print("  y  ");
@@ -357,8 +420,6 @@ int main() {
         print_num(static_cast<std::int32_t>(u_now * 1000.0f));
         print("/1000  D6 ");
         print((GPIOB_IDR & (1u << 10)) ? "high" : "low ");
-        print("  d_hat ");
-        print_mv(d_hat_now);
         print("  mpc ");
         print_num(static_cast<std::int32_t>(cycles / CYCLES_PER_US));          // 16 cycles = 1 us
         print(" us = ");
@@ -378,7 +439,9 @@ int main() {
 
 extern "C" std::uint32_t _estack, _sidata, _sdata, _edata, _sbss, _ebss;
 
-extern "C" void Reset_Handler() {
+
+// Runs from flash: copies everything else into RAM, then never touches flash again
+extern "C" [[gnu::section(".boot")]] void Reset_Handler() {
     SCB_CPACR = SCB_CPACR | (0xFu << 20);
     asm volatile("dsb\n isb");
     std::uint32_t* src = &_sidata;
@@ -388,19 +451,21 @@ extern "C" void Reset_Handler() {
     for (std::uint32_t* dst = &_sbss; dst < &_ebss;) {
         *dst++ = 0;
     }
+    SCB_VTOR = reinterpret_cast<std::uint32_t>(vector_table);
     main();
     while (true) {
     }
 }
-
 extern "C" void Fault_Handler() {
     while (true) {
     }
 }
 
-// Vector table: stack pointer, reset, 13 core exceptions, SysTick (entry 15)
-[[gnu::section(".isr_vector"), gnu::used]]
-const void* const vector_table[16] = {
+[[gnu::section(".boot_vectors"), gnu::used]]
+const void* const boot_vectors[2] = {&_estack, reinterpret_cast<const void*>(Reset_Handler)};
+
+// The real vector table, in RAM: stack pointer, reset, 13 core exceptions, SysTick (entry 15)
+alignas(256) const void* vector_table[55] = {
     &_estack,
     reinterpret_cast<const void*>(Reset_Handler),
     reinterpret_cast<const void*>(Fault_Handler),   // NMI

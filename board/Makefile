@@ -6,18 +6,19 @@ CXXFLAGS = -std=c++20 -mcpu=cortex-m4 -mthumb -mfloat-abi=hard -mfpu=fpv4-sp-d16
            -Iinclude -MMD -MP
 BUILD    = build
 
-# Every .cpp in this folder and in src/
 SRCS = $(wildcard *.cpp src/*.cpp)
 OBJS = $(patsubst %.cpp,$(BUILD)/%.o,$(SRCS))
 
+SLOT_A  = 0x20010000
+SLOT_B  = 0x20014000
+VERSION ?= 1
+
 all: $(BUILD)/main.bin
 
-# Compile each .cpp on its own into build/
 $(BUILD)/%.o: %.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-# Link them together
 $(BUILD)/main.elf: $(OBJS) stm32f401re.ld
 	$(CXX) $(CXXFLAGS) -T stm32f401re.ld $(OBJS) -o $@
 
@@ -33,9 +34,19 @@ monitor:
 log:
 	python3 utils/log.py /dev/ttyACM0
 
+module:
+	$(MAKE) -B $(BUILD)/mpc_A.bin $(BUILD)/mpc_B.bin
+
+$(BUILD)/mpc_%.elf: modules/mpc/module.cpp include/*.h modules/module.ld
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -DVERSION=$(VERSION) -T modules/module.ld -Wl,--defsym=SLOT=$(SLOT_$*) $< -o $@
+
+$(BUILD)/mpc_%.bin: $(BUILD)/mpc_%.elf
+	$(OBJCOPY) -O binary $< $@
+
 clean:
 	rm -rf $(BUILD)
 
 -include $(OBJS:.o=.d)
 
-.PHONY: all flash monitor clean log
+.PHONY: all flash monitor clean log module
