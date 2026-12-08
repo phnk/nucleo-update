@@ -1,16 +1,42 @@
 #!/usr/bin/env python3
+# Usage: python3 utils/log.py [port] [-d] [--reset] [image@seconds ...]
+#   e.g. python3 utils/log.py build/mpc_A.bin@3 build/mpc_B.bin@6
+#   -d: degrade first (the PI runs while each image loads), --reset: reset the board via st-flash
 from pathlib import Path
 
 import csv
+import struct
+import subprocess
 import sys
 import time
+import zlib
 
 import serial
 import matplotlib
 matplotlib.use("Agg")                  # draw to a file, no window needed
 import matplotlib.pyplot as plt
 
-port = sys.argv[1] if len(sys.argv) > 1 else "/dev/ttyACM0"
+port, uploads, command, reset = "/dev/ttyACM0", [], b"U", False
+for arg in sys.argv[1:]:
+    if arg == "-d":
+        command = b"D"
+    elif arg == "--reset":
+        reset = True
+    elif "@" in arg:
+        path, at = arg.split("@")
+        uploads.append((float(at), path))
+    else:
+        port = arg
+uploads.sort()
+
+
+def packet(path):
+    img = bytearray(open(path, "rb").read())
+    slot = b"A" if struct.unpack_from("<I", img, 12)[0] < 0x20014000 else b"B"
+    img[8:12] = bytes(4)
+    img[8:12] = struct.pack("<I", zlib.crc32(img))
+    return command + slot + struct.pack("<I", len(img)) + img
+
 
 build = Path(__file__).resolve().parent.parent / "build"
 build.mkdir(exist_ok=True)
@@ -19,14 +45,30 @@ csv_file = build / "log.csv"
 png_file = build / "log.png"
 compare_file = build / "compare.png"
 
-with serial.Serial(port, 115200, timeout=1) as s:
-    print("Press RESET on the board. Recording takes 10 s, then the board sends it.")
-    lines, receiving = [], False
+events = []                            # (version, start_ms, switch_ms) for each update
+with serial.Serial(port, 115200, timeout=0.05) as s:
+    if reset:
+        subprocess.run(["st-flash", "reset"], capture_output=True)
+    else:
+        print("Press RESET on the board. Recording takes 10 s, then the board sends it.")
+    lines, receiving, buf, t0 = [], False, b"", None
     deadline = time.monotonic() + 120
     period_ms = 10
     while time.monotonic() < deadline:
-        line = s.readline().decode(errors="replace").strip()
-        if line == "# log start":
+        if t0 is not None and uploads and time.monotonic() - t0 >= uploads[0][0]:
+            s.write(packet(uploads.pop(0)[1]))
+        buf += s.readline()
+        if not buf.endswith(b"\n"):
+            continue                   # no complete line yet
+        line, buf = buf.decode(errors="replace").strip(), b""
+        if "base running" in line:
+            t0 = time.monotonic()      # the board just reset: upload times count from here
+        elif "# load" in line:
+            print(line)
+            w = line[line.index("# load"):].split()
+            if w[2] == "ok":
+                events.append((int(w[4][1:]), int(w[6]), int(w[8])))
+        elif line == "# log start":
             receiving = True
             print("receiving...")
         elif line == "# log end":
@@ -57,22 +99,27 @@ mid.plot(t, col("u_permille", 0.001), color="tab:green", label="u (duty cycle)")
 mid.legend(loc="upper left"); mid.grid()
 
 bottom.plot(t, col("d_mv", 0.001), ":", color="tab:red", label="real disturbance (V)")
-bottom.plot(t, col("d_hat_mv", 0.001), color="tab:purple", label="estimated disturbance (V)")
 bottom.legend(loc="upper left"); bottom.grid()
 
 cpu.plot(t, [v / (period_ms * 10) for v in col("mpc_us")], color="tab:gray", label="controller CPU use (%)")
 cpu.set_ylim(0, 100); cpu.set_xlabel("time (s)"); cpu.legend(loc="upper left"); cpu.grid()
 
-mode = col("mode")
+mode = col("mode")                                         # 0 = PI, otherwise the module version
 start = None
 for i in range(len(t)):
-    if mode[i] == 1 and start is None:
+    if mode[i] == 0 and start is None:
         start = t[i]                                       # PI took over
-    if start is not None and (mode[i] == 0 or i == len(t) - 1):
+    if start is not None and (mode[i] != 0 or i == len(t) - 1):
         for ax in (top, mid, bottom, cpu):
             ax.axvspan(start, t[i], color="tab:orange", alpha=0.15)
-        start = None                                       # MPC is back
-top.set_title("shaded = degraded controller (PI) in charge")
+        start = None                                       # a module is back
+
+for version, start_ms, switch_ms in events:
+    for ax in (top, mid, bottom, cpu):
+        ax.axvline(start_ms / 1000, color="black", ls=":", lw=1)
+        ax.axvline(switch_ms / 1000, color="black", lw=1)
+    top.text(switch_ms / 1000, top.get_ylim()[1], f" v{version}", va="top")
+top.set_title("shaded = PI in charge, dotted = upload starts, solid = switch to the new version")
 
 fig.tight_layout()
 fig.savefig(png_file)
@@ -88,7 +135,7 @@ for k in range(1, len(rows) - after):
         continue                                           # target also changed, skip
     row = 0 if target[k] < 1650 else 1
     column = 0 if d[k] > d[k - 1] else 1
-    who = "PI" if mode[k] == 1 else "MPC"
+    who = "PI" if mode[k] == 0 else f"v{int(mode[k])}"
     ax = axes[row][column]
     ax.plot([(j - k) * 10 for j in range(k - before, k + after)],
             [y[j] - target[j] for j in range(k - before, k + after)],

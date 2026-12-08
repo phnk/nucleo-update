@@ -23,4 +23,4 @@ float step(const Inputs& in) {
 }
 
 [[gnu::section(".header"), gnu::used]]
-const ControllerHeader header = {MAGIC, VERSION, 0, &_image_end, init, step};
+const ControllerHeader header = {MAGIC, VERSION, 0, &_image_end, 11000, init, step};

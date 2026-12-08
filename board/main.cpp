@@ -74,6 +74,9 @@ const ControllerHeader* volatile active = nullptr;
 extern const void* vector_table[55];
 
 PiController degraded;
+std::uint32_t degrade_tick;
+std::uint32_t estimate_us;
+std::uint32_t delta_max_us;
 
 float u_next = 0.5f;
 
@@ -264,7 +267,7 @@ extern "C" void SysTick_Handler() {
         e.u_permille = static_cast<std::int16_t>(u_applied * 1000.0f);
         e.d_mv = (GPIOB_IDR & (1u << 10)) ? 3300 : 0;
         e.mpc_us = static_cast<std::int16_t>(cycles / CYCLES_PER_US);
-        e.mode = degraded_active ? 1 : 0;
+        e.mode = degraded_active ? 0 : static_cast<std::int16_t>(active->version);
         log_count = log_count + 1;
     }
 
@@ -276,24 +279,27 @@ extern "C" void SysTick_Handler() {
     tick = tick + 1;
 }
 
-// Upload: 'U', slot letter, image length (4 bytes, little-endian), then the image
 std::uint8_t rx_head[6];
 std::uint8_t* rx_slot;
 std::uint32_t rx_len;
 volatile std::uint32_t rx_count;
 volatile std::uint32_t rx_last_tick;
 volatile bool rx_done;
+volatile std::uint32_t rx_start_tick;
+volatile std::uint32_t rx_start_cycles;
+volatile std::uint32_t rx_end_cycles;
+
 
 extern "C" void USART2_IRQHandler() {
-    (void)USART2_SR;                                    // reading SR then DR also clears an overrun
+    (void)USART2_SR;    // reading SR then DR also clears an overrun
     const std::uint8_t b = static_cast<std::uint8_t>(USART2_DR);
     rx_last_tick = tick;
     if (rx_done) {
-        return;                                         // last image not checked yet
+        return;         // last image not checked yet
     }
     if (rx_count < 6) {
         rx_head[rx_count] = b;
-        rx_count = (rx_head[0] == 'U') ? rx_count + 1 : 0;
+        rx_count = (rx_head[0] == 'U' || rx_head[0] == 'D') ? rx_count + 1 : 0;
         if (rx_count == 6) {
             rx_len = rx_head[2] | (rx_head[3] << 8) | (rx_head[4] << 16) | (rx_head[5] << 24);
             rx_slot = reinterpret_cast<std::uint8_t*>(rx_head[1] == 'A' ? SLOT_A : SLOT_B);
@@ -301,6 +307,9 @@ extern "C" void USART2_IRQHandler() {
                           || rx_slot == reinterpret_cast<const std::uint8_t*>(active);
             if (bad) {
                 rx_count = 0;
+            } else {
+                rx_start_tick = tick;
+                rx_start_cycles = DWT_CYCCNT;
             }
         }
         return;
@@ -308,6 +317,9 @@ extern "C" void USART2_IRQHandler() {
     rx_slot[rx_count - 6] = b;
     rx_count = rx_count + 1;
     rx_done = (rx_count == 6 + rx_len);
+    if (rx_done) {
+        rx_end_cycles = DWT_CYCCNT;
+    }
 }
 
 // CRC-32 as in zlib, with the header's crc field counted as zero
@@ -322,25 +334,80 @@ std::uint32_t crc32(const std::uint8_t* p, std::uint32_t n) {
     return ~c;
 }
 
+void print_field(const char* name, std::uint32_t value) {
+    print(name);
+    print_num(static_cast<std::int32_t>(value));
+}
+
+
 void check_upload() {
+    if (estimate_us == 0 && rx_count >= 6 + sizeof(ControllerHeader)) {
+        const auto* h = reinterpret_cast<const ControllerHeader*>(rx_slot);
+        const float cpu_left = (rx_head[0] == 'D') ? 1.0f : 1.0f - static_cast<float>(cycles_max) / PERIOD_CYCLES;
+        const float work_us = rx_len * 100.0f / CYCLES_PER_US + h->init_us;
+        estimate_us = rx_len * 90
+                    + static_cast<std::uint32_t>(work_us / cpu_left)
+                    + 10000
+                    + PERIOD_MS * 1000;
+        delta_max_us = (target_now > 1.65f) ? DELTA_MAX_US_1V9 : DELTA_MAX_US_1V4;
+    }
+
+    if (rx_head[0] == 'D' && estimate_us != 0 && estimate_us <= delta_max_us && active != nullptr) {
+        pi_init(degraded);
+        asm volatile("cpsid i");
+        active = nullptr;
+        degrade_tick = tick;
+        asm volatile("cpsie i");
+    }
+
     if (rx_done) {
+        const std::uint32_t t0 = DWT_CYCCNT;
+        const bool refused = estimate_us > delta_max_us;
         const auto* h = reinterpret_cast<const ControllerHeader*>(rx_slot);
         const bool ok = h->magic == MAGIC
                      && reinterpret_cast<std::uint32_t>(h->end) == reinterpret_cast<std::uint32_t>(rx_slot) + rx_len
                      && crc32(rx_slot, rx_len) == h->crc;
-        if (ok) {
+        const std::uint32_t t1 = DWT_CYCCNT;
+        std::uint32_t t2 = t1, switch_tick = 0, wait = 0;
+        if (ok && !refused) {
             asm volatile("dsb\n isb");
             h->init();
+            t2 = DWT_CYCCNT;
+            asm volatile("cpsid i");                    // no tick between these three lines
             active = h;
+            switch_tick = tick;
+            wait = SYST_CVR;                            // cycles left until the next tick
+            asm volatile("cpsie i");
         }
-        print(ok ? "# load ok " : "# load failed ");
+        print(refused ? "# load refused " : ok ? "# load ok " : "# load failed ");
         uart_putc(static_cast<char>(rx_head[1]));
+        if (refused) {
+            print_field(" estimate_us ", estimate_us);
+            print_field(" max_us ", delta_max_us);
+        } else if (ok) {
+            print_field(" v", h->version);
+            print_field(" start_ms ", rx_start_tick * PERIOD_MS);
+            print_field(" switch_ms ", switch_tick * PERIOD_MS);
+            print_field(" transfer_us ", (rx_end_cycles - rx_start_cycles) / CYCLES_PER_US);
+            print_field(" pickup_us ", (t0 - rx_end_cycles) / CYCLES_PER_US);
+            print_field(" check_us ", (t1 - t0) / CYCLES_PER_US);
+            print_field(" init_us ", (t2 - t1) / CYCLES_PER_US);
+            print_field(" wait_us ", wait / CYCLES_PER_US);
+
+            if (rx_head[0] == 'D') {
+                print_field(" degrade_ms ", degrade_tick * PERIOD_MS);
+            }
+            print_field(" estimate_us ", estimate_us);
+            print_field(" total_us ", (t2 - rx_start_cycles + wait) / CYCLES_PER_US);
+        }
         print("\r\n");
         rx_count = 0;
+        estimate_us = 0;
         rx_done = false;
     }
     if (rx_count != 0 && tick - rx_last_tick > 1000 / PERIOD_MS) {
         rx_count = 0;                                   // transfer stalled: start over
+        estimate_us = 0;
     }
 }
 
@@ -392,7 +459,7 @@ int main() {
         check_upload();
 
         if (log_count == LOG_LEN && !log_sent) {
-            //dump_log();
+            dump_log();
             log_sent = true;
         }
 

@@ -17,6 +17,7 @@ struct ControllerHeader {
     std::uint32_t version;
     std::uint32_t crc;
     const void* end;
+    std::uint32_t init_us;
     void (*init)();
     float (*step)(const Inputs& in);
 };

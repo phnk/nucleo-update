@@ -39,14 +39,19 @@ module:
 
 $(BUILD)/mpc_%.elf: modules/mpc/module.cpp include/*.h modules/module.ld
 	@mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) -DVERSION=$(VERSION) -T modules/module.ld -Wl,--defsym=SLOT=$(SLOT_$*) $< -o $@
+	$(CXX) $(CXXFLAGS) -DVERSION=$(VERSION) $(if $(ROUNDS),-DMPC_ROUNDS=$(ROUNDS)) -T modules/module.ld -Wl,--defsym=SLOT=$(SLOT_$*) $< -o $@
 
 $(BUILD)/mpc_%.bin: $(BUILD)/mpc_%.elf
 	$(OBJCOPY) -O binary $< $@
+
+update_log:
+	$(MAKE) -B $(BUILD)/mpc_A.bin VERSION=1
+	$(MAKE) -B $(BUILD)/mpc_B.bin VERSION=2
+	python3 utils/log.py build/mpc_A.bin@3 build/mpc_B.bin@6
 
 clean:
 	rm -rf $(BUILD)
 
 -include $(OBJS:.o=.d)
 
-.PHONY: all flash monitor clean log module
+.PHONY: all flash monitor clean log module update_log

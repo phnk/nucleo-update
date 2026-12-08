@@ -14,7 +14,11 @@ constexpr int N = 20;
 constexpr float Q = 1.0f;
 constexpr float RHO = 0.05f;
 
-constexpr int ROUNDS = 10;
+#ifndef MPC_ROUNDS
+#define MPC_ROUNDS 10
+#endif
+constexpr int ROUNDS = MPC_ROUNDS;
+
 constexpr float D_GAIN = 0.2f;
 
 struct Model {
